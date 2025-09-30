@@ -61,6 +61,7 @@ ctrlc = "3.2.5"
 futures-channel = "0.3"
 futures-sink = "0.3"
 const-hex = "1.14.1"
+getrandom = { version = "0.3", features = ["wasm_js"] }
 lazy_static = "1.4.0"
 num-format = "0.4.4"
 num_cpus = "1.15.0"
