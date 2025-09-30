@@ -165,12 +165,24 @@ impl HttpExporterBuilder {
                 feature = "reqwest-client"
             ))]
             {
-                http_client = Some(Arc::new(
-                    reqwest::Client::builder()
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    http_client = Some(Arc::new(
+                        reqwest::Client::builder()
+                            .timeout(timeout)
+                            .build()
+                            .unwrap_or_default(),
+                    ) as Arc<dyn HttpClient>);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    use opentelemetry_http::WasmReqwestClient;
+                    let reqwest_client = reqwest::Client::builder()
                         .timeout(timeout)
                         .build()
-                        .unwrap_or_default(),
-                ) as Arc<dyn HttpClient>);
+                        .unwrap_or_default();
+                    http_client = Some(Arc::new(WasmReqwestClient::new(reqwest_client)) as Arc<dyn HttpClient>);
+                }
             }
             #[cfg(all(
                 not(feature = "hyper-client"),
