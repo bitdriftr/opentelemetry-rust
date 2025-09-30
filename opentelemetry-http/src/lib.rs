@@ -63,8 +63,40 @@ pub type HttpError = Box<dyn std::error::Error + Send + Sync + 'static>;
 ///
 /// Users sometime choose HTTP clients that relay on a certain async runtime. This trait allows
 /// users to bring their choice of HTTP client.
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 pub trait HttpClient: Debug + Send + Sync {
+    /// Send the specified HTTP request with `Vec<u8>` payload
+    ///
+    /// Returns the HTTP response including the status code and body.
+    ///
+    /// Returns an error if it can't connect to the server or the request could not be completed,
+    /// e.g. because of a timeout, infinite redirects, or a loss of connection.
+    #[deprecated(note = "Use `send_bytes` with `Bytes` payload instead.")]
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<Response<Bytes>, HttpError> {
+        self.send_bytes(request.map(Into::into)).await
+    }
+
+    /// Send the specified HTTP request with `Bytes` payload.
+    ///
+    /// Returns the HTTP response including the status code and body.
+    ///
+    /// Returns an error if it can't connect to the server or the request could not be completed,
+    /// e.g. because of a timeout, infinite redirects, or a loss of connection.
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError>;
+}
+
+/// A minimal interface necessary for sending requests over HTTP.
+/// Used primarily for exporting telemetry over HTTP. Also used for fetching
+/// sampling strategies for JaegerRemoteSampler
+///
+/// Users sometime choose HTTP clients that relay on a certain async runtime. This trait allows
+/// users to bring their choice of HTTP client.
+///
+/// WASM variant without Send + Sync requirements since WASM is single-threaded.
+#[cfg(target_arch = "wasm32")]
+#[async_trait(?Send)]
+pub trait HttpClient: Debug {
     /// Send the specified HTTP request with `Vec<u8>` payload
     ///
     /// Returns the HTTP response including the status code and body.
@@ -91,65 +123,6 @@ mod reqwest {
 
     use super::{async_trait, Bytes, HttpClient, HttpError, Request, Response};
 
-    /// WASM-compatible wrapper for reqwest::Client
-    /// On WASM, we need to implement Send + Sync manually since the underlying
-    /// futures are not Send (WASM is single-threaded anyway)
-    #[cfg(target_arch = "wasm32")]
-    pub struct WasmReqwestClient {
-        inner: reqwest::Client,
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    impl WasmReqwestClient {
-        pub fn new(client: reqwest::Client) -> Self {
-            Self { inner: client }
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    impl std::fmt::Debug for WasmReqwestClient {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("WasmReqwestClient").finish()
-        }
-    }
-
-    // SAFETY: WASM is single-threaded, so Send + Sync are meaningless but safe to implement
-    #[cfg(target_arch = "wasm32")]
-    unsafe impl Send for WasmReqwestClient {}
-    #[cfg(target_arch = "wasm32")]
-    unsafe impl Sync for WasmReqwestClient {}
-
-    #[cfg(target_arch = "wasm32")]
-    #[async_trait]
-    impl HttpClient for WasmReqwestClient {
-        async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-            use wasm_bindgen_futures::JsFuture;
-            use wasm_bindgen::JsValue;
-            
-            otel_debug!(name: "ReqwestClient.Send");
-            let request = request.try_into()?;
-            
-            // Use a different approach - get the response synchronously first
-            let response_future = self.inner.execute(request);
-            let response = response_future.await?.error_for_status()?;
-            
-            // Get headers before consuming response
-            let status = response.status();
-            let headers = response.headers().clone();
-            
-            // Get bytes
-            let bytes_future = response.bytes();
-            let bytes = bytes_future.await?;
-            
-            let mut http_response = Response::builder()
-                .status(status)
-                .body(bytes)?;
-            *http_response.headers_mut() = headers;
-
-            Ok(http_response)
-        }
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[async_trait]
     impl HttpClient for reqwest::Client {
@@ -167,9 +140,22 @@ mod reqwest {
         }
     }
 
-// Re-export WASM-specific types
-#[cfg(all(feature = "reqwest", target_arch = "wasm32"))]
-pub use crate::reqwest::WasmReqwestClient;
+    #[cfg(target_arch = "wasm32")]
+    #[async_trait(?Send)]
+    impl HttpClient for reqwest::Client {
+        async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+            otel_debug!(name: "ReqwestClient.Send");
+            let request = request.try_into()?;
+            let mut response = self.execute(request).await?.error_for_status()?;
+            let headers = std::mem::take(response.headers_mut());
+            let mut http_response = Response::builder()
+                .status(response.status())
+                .body(response.bytes().await?)?;
+            *http_response.headers_mut() = headers;
+
+            Ok(http_response)
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "reqwest-blocking")]
